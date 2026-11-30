@@ -39,6 +39,9 @@ ADBLOCK_REMOTE_URL = (
 ADBLOCK_DAT_REMOTE_URL = (
     "https://raw.githubusercontent.com/217heidai/adblockfilters/main/rules/adblockv2raylite.dat"
 )
+AWAVENUE_ADS_REMOTE_URL = (
+    "https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/AWAvenue-Ads-Rule.txt"
+)
 
 EXCLUDED_UPSTREAM_GEOSITE_CODES = {
     "TRACKERSLIST",
@@ -281,6 +284,89 @@ def load_geosite_dat_domains(file_path: str, target_tag: str = "") -> List[Tuple
     return domains
 
 
+def load_adguard_domains(
+    file_path: str,
+) -> Tuple[List[Tuple[int, str]], Set[str], Set[str]]:
+    """
+    解析 AdGuard / ABP 格式的轻量广告规则文件（如 AWAvenue-Ads-Rule）。
+    支持：
+      - `||domain^` -> GeoSite RootDomain (type=2)
+      - `|domain^`  -> GeoSite Full (type=3)
+      - `*keyword*` -> GeoSite Plain/Keyword (type=0) 或 Rust 安全正则 (type=1)
+      - `@@||domain^` / `@@|domain^` -> 白名单放行集合（在合并阶段剔除）
+    忽略注释、空行以及带局部修饰符的浏览器规则，避免整站误杀。
+    """
+    domains: List[Tuple[int, str]] = []
+    allow_suffix: Set[str] = set()
+    allow_exact: Set[str] = set()
+
+    with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith(("!", "#", "[")):
+                continue
+            # 跳过带复杂条件修饰符的规则（仅允许无修饰符或纯 $important）
+            if "$" in line:
+                rule_part, mod = line.split("$", 1)
+                if mod.strip().lower() != "important":
+                    continue
+                line = rule_part.strip()
+            if not line or "/" in line:
+                continue
+
+            if line.startswith("@@||") and line.endswith("^"):
+                dom = line[4:-1].strip().lower()
+                if dom and "*" not in dom:
+                    allow_suffix.add(dom)
+            elif line.startswith("@@|") and line.endswith("^"):
+                dom = line[3:-1].strip().lower()
+                if dom and "*" not in dom:
+                    allow_exact.add(dom)
+            elif line.startswith("||") and line.endswith("^"):
+                dom = line[2:-1].strip().lower()
+                if dom and "*" not in dom and "." in dom:
+                    domains.append((2, dom))
+            elif line.startswith("|") and line.endswith("^"):
+                dom = line[1:-1].strip().lower()
+                if dom and "*" not in dom and "." in dom:
+                    domains.append((3, dom))
+            elif "*" in line:
+                # 处理形如 `*-ad.sm.cn*` 的通配规则：首尾通配转 keyword，内部通配转 Rust 兼容正则
+                trimmed = line.strip("*").lower()
+                if not trimmed or "." not in trimmed:
+                    continue
+                if line.startswith("*") and line.endswith("*") and "*" not in trimmed:
+                    domains.append((0, trimmed))
+                else:
+                    regex = "^" + ".*".join(re.escape(p) for p in line.lower().split("*")) + "$"
+                    validate_and_compile_regex(regex)
+                    domains.append((1, regex))
+
+    return domains, allow_suffix, allow_exact
+
+
+def filter_allowed_domains(
+    domains: List[Tuple[int, str]],
+    allow_suffix: Set[str],
+    allow_exact: Set[str],
+) -> List[Tuple[int, str]]:
+    """按白名单集合过滤合并后的域名规则。"""
+    if not allow_suffix and not allow_exact:
+        return domains
+
+    def is_allowed(dom: str) -> bool:
+        d = dom.lower()
+        if d in allow_exact:
+            return True
+        parts = d.split(".")
+        for i in range(len(parts)):
+            if ".".join(parts[i:]) in allow_suffix:
+                return True
+        return False
+
+    return [(dtype, dval) for dtype, dval in domains if dtype not in (2, 3) or not is_allowed(dval)]
+
+
 # ---------------------------------------------------------------------------
 # Main Build Pipeline
 # ---------------------------------------------------------------------------
@@ -310,9 +396,10 @@ def build_geodata(base_dir: str, offline: bool = False) -> None:
     rules_dir = os.path.normpath(os.path.join(base_dir, "..", "rules"))
     os.makedirs(custom_dir, exist_ok=True)
 
-    # 1. Update BlockHttpDNS & Adblock Lite rule if online
+    # 1. Update BlockHttpDNS & Adblock Lite / AWAvenue Ads rule if online
     blockhttpdns_path = os.path.join(custom_dir, "blockhttpdns.json")
     adblock_dat_path = os.path.join(custom_dir, "adblockv2raylite.dat")
+    awavenue_txt_path = os.path.join(custom_dir, "aw-avenue-ads.txt")
     adlite_json_path = os.path.join(rules_dir, "adlite.json")
     if not offline:
         try:
@@ -339,6 +426,21 @@ def build_geodata(base_dir: str, offline: bool = False) -> None:
                     f.write(content)
         except Exception as e:
             print(f"[!] Warning: Could not sync remote adblockv2raylite.dat: {e}")
+
+        try:
+            print(f"[*] Syncing custom rule: aw-avenue-ads.txt ...")
+            req = urllib.request.Request(
+                AWAVENUE_ADS_REMOTE_URL, headers={"User-Agent": "HonkGeoDataBuilder/1.0"}
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                content = resp.read()
+                decoded = content.decode("utf-8")
+                if "||" not in decoded or len(decoded.splitlines()) < 100:
+                    raise ValueError("Unexpected AWAvenue-Ads-Rule payload")
+                with open(awavenue_txt_path, "wb") as f:
+                    f.write(content)
+        except Exception as e:
+            print(f"[!] Warning: Could not sync remote aw-avenue-ads.txt: {e}")
 
     # 2. Fetch Upstream geosite-all.dat and geoip.dat
     geosite_fallback = os.path.join(base_dir, "geosite.dat")
@@ -378,7 +480,7 @@ def build_geodata(base_dir: str, offline: bool = False) -> None:
     doh_doms, _ = load_singbox_rule_json(os.path.join(custom_dir, "doh-canary.json"))
     custom_geosite_groups["DOH-CANARY"] = list(dict.fromkeys(doh_doms))
 
-    # 4.6 ADLITE & ADS (8,480 lite adblock rules replacing 102,738 bloated upstream rules)
+    # 4.6 ADLITE & ADS (217heidai lite + AWAvenue-Ads-Rule 轻量合并，兼顾路由器低内存与国内 App 广告拦截)
     adlite_doms: List[Tuple[int, str]] = []
     if os.path.exists(adblock_dat_path):
         print(f"[*] Loading adlite domains from {adblock_dat_path} ...")
@@ -389,8 +491,19 @@ def build_geodata(base_dir: str, offline: bool = False) -> None:
     else:
         raise FileNotFoundError("Neither adblockv2raylite.dat nor adlite.json found for ADLITE!")
 
-    custom_geosite_groups["ADLITE"] = list(dict.fromkeys(adlite_doms))
-    custom_geosite_groups["ADS"] = list(dict.fromkeys(adlite_doms))
+    aw_allow_suf: Set[str] = set()
+    aw_allow_exact: Set[str] = set()
+    if os.path.exists(awavenue_txt_path):
+        aw_doms, aw_allow_suf, aw_allow_exact = load_adguard_domains(awavenue_txt_path)
+        print(
+            f"[*] Merging AWAvenue-Ads-Rule: +{len(aw_doms)} rules "
+            f"(base={len(adlite_doms)}, allowlist={len(aw_allow_suf) + len(aw_allow_exact)})"
+        )
+        adlite_doms.extend(aw_doms)
+
+    merged_adlite = list(dict.fromkeys(filter_allowed_domains(adlite_doms, aw_allow_suf, aw_allow_exact)))
+    custom_geosite_groups["ADLITE"] = merged_adlite
+    custom_geosite_groups["ADS"] = merged_adlite
 
     # -----------------------------------------------------------------------
     # 5. Assemble geosite.dat
