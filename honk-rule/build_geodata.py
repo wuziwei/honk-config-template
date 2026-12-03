@@ -33,14 +33,11 @@ BLOCKHTTPDNS_REMOTE_URL = (
     "https://raw.githubusercontent.com/senshinya/singbox_ruleset/main/rule/BlockHttpDNS/BlockHttpDNS.json"
 )
 
-ADBLOCK_REMOTE_URL = (
-    "https://raw.githubusercontent.com/217heidai/adblockfilters/main/rules/adblocksingboxlite.json"
-)
-ADBLOCK_DAT_REMOTE_URL = (
-    "https://raw.githubusercontent.com/217heidai/adblockfilters/main/rules/adblockv2raylite.dat"
-)
 AWAVENUE_ADS_REMOTE_URL = (
     "https://raw.githubusercontent.com/TG-Twilight/AWAvenue-Ads-Rule/main/AWAvenue-Ads-Rule.txt"
+)
+HAGEZI_LIGHT_REMOTE_URL = (
+    "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt"
 )
 
 EXCLUDED_UPSTREAM_GEOSITE_CODES = {
@@ -396,11 +393,10 @@ def build_geodata(base_dir: str, offline: bool = False) -> None:
     rules_dir = os.path.normpath(os.path.join(base_dir, "..", "rules"))
     os.makedirs(custom_dir, exist_ok=True)
 
-    # 1. Update BlockHttpDNS & Adblock Lite / AWAvenue Ads rule if online
+    # 1. Update BlockHttpDNS, HaGeZi Light & AWAvenue Ads rule if online
     blockhttpdns_path = os.path.join(custom_dir, "blockhttpdns.json")
-    adblock_dat_path = os.path.join(custom_dir, "adblockv2raylite.dat")
+    hagezi_txt_path = os.path.join(custom_dir, "hagezi-light.txt")
     awavenue_txt_path = os.path.join(custom_dir, "aw-avenue-ads.txt")
-    adlite_json_path = os.path.join(rules_dir, "adlite.json")
     if not offline:
         try:
             print(f"[*] Syncing custom rule: blockhttpdns ...")
@@ -416,16 +412,19 @@ def build_geodata(base_dir: str, offline: bool = False) -> None:
             print(f"[!] Warning: Could not sync remote blockhttpdns.json: {e}")
 
         try:
-            print(f"[*] Syncing custom rule: adblockv2raylite.dat ...")
+            print(f"[*] Syncing custom rule: hagezi-light.txt ...")
             req = urllib.request.Request(
-                ADBLOCK_DAT_REMOTE_URL, headers={"User-Agent": "HonkGeoDataBuilder/1.0"}
+                HAGEZI_LIGHT_REMOTE_URL, headers={"User-Agent": "HonkGeoDataBuilder/1.0"}
             )
             with urllib.request.urlopen(req, timeout=30) as resp:
                 content = resp.read()
-                with open(adblock_dat_path, "wb") as f:
+                decoded = content.decode("utf-8")
+                if "||" not in decoded or len(decoded.splitlines()) < 1000:
+                    raise ValueError("Unexpected HaGeZi Light payload")
+                with open(hagezi_txt_path, "wb") as f:
                     f.write(content)
         except Exception as e:
-            print(f"[!] Warning: Could not sync remote adblockv2raylite.dat: {e}")
+            print(f"[!] Warning: Could not sync remote hagezi-light.txt: {e}")
 
         try:
             print(f"[*] Syncing custom rule: aw-avenue-ads.txt ...")
@@ -480,28 +479,35 @@ def build_geodata(base_dir: str, offline: bool = False) -> None:
     doh_doms, _ = load_singbox_rule_json(os.path.join(custom_dir, "doh-canary.json"))
     custom_geosite_groups["DOH-CANARY"] = list(dict.fromkeys(doh_doms))
 
-    # 4.6 ADLITE & ADS (217heidai lite + AWAvenue-Ads-Rule 轻量合并，兼顾路由器低内存与国内 App 广告拦截)
+    # 4.6 ADLITE & ADS (对齐 Sing-box：HaGeZi Light + AWAvenue-Ads-Rule，剔除激进误杀源)
     adlite_doms: List[Tuple[int, str]] = []
-    if os.path.exists(adblock_dat_path):
-        print(f"[*] Loading adlite domains from {adblock_dat_path} ...")
-        adlite_doms = load_geosite_dat_domains(adblock_dat_path)
-    elif os.path.exists(adlite_json_path):
-        print(f"[*] Loading adlite domains from {adlite_json_path} ...")
-        adlite_doms, _ = load_singbox_rule_json(adlite_json_path)
-    else:
-        raise FileNotFoundError("Neither adblockv2raylite.dat nor adlite.json found for ADLITE!")
+    allow_suf: Set[str] = set()
+    allow_exact: Set[str] = set()
 
-    aw_allow_suf: Set[str] = set()
-    aw_allow_exact: Set[str] = set()
+    if os.path.exists(hagezi_txt_path):
+        hg_doms, hg_allow_suf, hg_allow_exact = load_adguard_domains(hagezi_txt_path)
+        print(
+            f"[*] Loading HaGeZi Light: {len(hg_doms)} rules "
+            f"(allowlist={len(hg_allow_suf) + len(hg_allow_exact)})"
+        )
+        adlite_doms.extend(hg_doms)
+        allow_suf.update(hg_allow_suf)
+        allow_exact.update(hg_allow_exact)
+
     if os.path.exists(awavenue_txt_path):
         aw_doms, aw_allow_suf, aw_allow_exact = load_adguard_domains(awavenue_txt_path)
         print(
             f"[*] Merging AWAvenue-Ads-Rule: +{len(aw_doms)} rules "
-            f"(base={len(adlite_doms)}, allowlist={len(aw_allow_suf) + len(aw_allow_exact)})"
+            f"(allowlist={len(aw_allow_suf) + len(aw_allow_exact)})"
         )
         adlite_doms.extend(aw_doms)
+        allow_suf.update(aw_allow_suf)
+        allow_exact.update(aw_allow_exact)
 
-    merged_adlite = list(dict.fromkeys(filter_allowed_domains(adlite_doms, aw_allow_suf, aw_allow_exact)))
+    if not adlite_doms:
+        raise FileNotFoundError("Neither hagezi-light.txt nor aw-avenue-ads.txt found for ADLITE!")
+
+    merged_adlite = list(dict.fromkeys(filter_allowed_domains(adlite_doms, allow_suf, allow_exact)))
     custom_geosite_groups["ADLITE"] = merged_adlite
     custom_geosite_groups["ADS"] = merged_adlite
 
