@@ -40,6 +40,29 @@ HAGEZI_LIGHT_REMOTE_URL = (
     "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt"
 )
 
+# Known upstream false-positive domains in adblock lists that break core media/IM functionality
+FALSE_POSITIVE_ALLOW_SUFFIX = {
+    "vodplayer.wxamedia.com",
+}
+
+FALSE_POSITIVE_ALLOW_EXACT = {
+    "szlong.weixin.qq.com",
+    "wxsnsdy.tc.qq.com",
+    "wxsnsdy.wxs.qq.com",
+    "wxsnsdythumb.wxs.qq.com",
+    "wxsmw.wxs.qq.com",
+    "wxa.wxs.qq.com",
+    "wximg.wxs.qq.com",
+    "gvideo.qpic.cn",
+    "video.dispatch.tc.qq.com",
+    "vlive.qqvideo.tc.qq.com",
+    "vpic.video.qq.com",
+    "wxaintpcos.wxqcloud.qq.com.cn",
+    "img2.360buyimg.com",
+    "mapi.m.jd.com",
+    "chat1.jd.com",
+}
+
 EXCLUDED_UPSTREAM_GEOSITE_CODES = {
     "TRACKERSLIST",
     "BITTORRENT",
@@ -479,10 +502,10 @@ def build_geodata(base_dir: str, offline: bool = False) -> None:
     doh_doms, _ = load_singbox_rule_json(os.path.join(custom_dir, "doh-canary.json"))
     custom_geosite_groups["DOH-CANARY"] = list(dict.fromkeys(doh_doms))
 
-    # 4.6 ADLITE & ADS (对齐 Sing-box：HaGeZi Light + AWAvenue-Ads-Rule，剔除激进误杀源)
+    # 4.6 ADLITE & ADS (对齐 Sing-box：HaGeZi Light + AWAvenue-Ads-Rule，剔除激进误杀源与常见业务误杀)
     adlite_doms: List[Tuple[int, str]] = []
-    allow_suf: Set[str] = set()
-    allow_exact: Set[str] = set()
+    allow_suf: Set[str] = set(FALSE_POSITIVE_ALLOW_SUFFIX)
+    allow_exact: Set[str] = set(FALSE_POSITIVE_ALLOW_EXACT)
 
     if os.path.exists(hagezi_txt_path):
         hg_doms, hg_allow_suf, hg_allow_exact = load_adguard_domains(hagezi_txt_path)
